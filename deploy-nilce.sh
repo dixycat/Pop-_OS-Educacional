@@ -6,6 +6,7 @@
 #   - Sem DNS-over-HTTPS (a rede da escola bloqueia a Cloudflare).
 #   - Mesmas regras aplicadas ao Chrome e ao Chromium, além do Brave.
 #   - Bloqueio de extensões, DevTools e modo visitante.
+#   - COSMIC Store visível para consultar o catálogo; instalações Flatpak bloqueadas.
 #   - Leo cortado também no /etc/hosts (URLBlocklist só barra navegação).
 #   - Restauração com trava contra molde vazio e pasta do Flatpak imutável.
 # Uso: sudo bash deploy-nilce.sh
@@ -26,6 +27,7 @@ fi
 
 # Estrutura esperada (pode estar em /opt/nilce, /etc/skel/Nilce ou ~/Nilce):
 #   Nilce/Scripts/            deploy-nilce.sh, gerar-sobre.sh, definir-wallpaper-padrao.sh
+#   Nilce/                    cosmic-store-nilce.apparmor
 #   Nilce/Fotos/              sobre-modelo.svg, wallpapers, créditos
 #   Nilce/Apps Educativos/    arquivos .deb para instalação offline
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -44,13 +46,13 @@ echo "📁 Arquivos do projeto em: $NILCE_DIR"
 # ==============================================================================
 echo "📦 Verificando dependências..."
 FALTAM=""
-for cmd in jq rsync rsvg-convert; do
+for cmd in jq rsync rsvg-convert apparmor_parser; do
     command -v "$cmd" >/dev/null 2>&1 || FALTAM="$FALTAM $cmd"
 done
 if [ -n "$FALTAM" ]; then
     echo "   Faltam:$FALTAM. Tentando instalar (precisa de internet)..."
-    if ! { apt-get update && apt-get install -y jq rsync librsvg2-bin; }; then
-        echo "❌ Não consegui instalar as dependências. Instale jq, rsync e librsvg2-bin"
+    if ! { apt-get update && apt-get install -y jq rsync librsvg2-bin apparmor; }; then
+        echo "❌ Não consegui instalar as dependências. Instale jq, rsync, librsvg2-bin e apparmor"
         echo "   (de preferência dentro da ISO, no chroot do Cubic) e rode de novo."
         exit 1
     fi
@@ -240,8 +242,39 @@ EOF_POLKIT
 chmod 644 /etc/polkit-1/rules.d/00-bloqueio-loja-aluno.rules
 systemctl try-restart polkit 2>/dev/null || true
 
-echo "✂️ Removendo o remoto Flathub do usuário..."
-sudo -u "$USUARIO" flatpak remote-delete --user flathub 2>/dev/null || true
+echo "📚 Configurando o catálogo Flathub para consulta na COSMIC Store..."
+if command -v flatpak >/dev/null 2>&1; then
+    if flatpak remote-add --system --if-not-exists flathub \
+        https://dl.flathub.org/repo/flathub.flatpakrepo; then
+        echo "✔️ Remoto Flathub disponível para consulta."
+    else
+        echo "⚠️ Não foi possível configurar o Flathub. A lista de aplicativos pode ficar vazia."
+    fi
+else
+    echo "⚠️ Flatpak não está instalado. A COSMIC Store não poderá listar aplicativos Flatpak."
+fi
+
+echo "🔒 Bloqueando instalações Flatpak iniciadas pela COSMIC Store..."
+APPARMOR_SRC="$NILCE_DIR/cosmic-store-nilce.apparmor"
+APPARMOR_DST="/etc/apparmor.d/cosmic-store-nilce"
+if [ ! -f "$APPARMOR_SRC" ] && [ -f "$SCRIPT_DIR/cosmic-store-nilce.apparmor" ]; then
+    APPARMOR_SRC="$SCRIPT_DIR/cosmic-store-nilce.apparmor"
+fi
+if [ -f "$APPARMOR_SRC" ]; then
+    install -m 644 "$APPARMOR_SRC" "$APPARMOR_DST"
+elif [ ! -f "$APPARMOR_DST" ]; then
+    echo "❌ Perfil AppArmor não encontrado: $APPARMOR_SRC. Instalação pela COSMIC Store não foi bloqueada."
+    exit 1
+fi
+if ! systemctl enable --now apparmor.service; then
+    echo "❌ Não foi possível iniciar o AppArmor. A COSMIC Store não foi protegida."
+    exit 1
+fi
+if ! apparmor_parser -r "$APPARMOR_DST"; then
+    echo "❌ Não foi possível carregar o perfil AppArmor. A COSMIC Store não foi protegida."
+    exit 1
+fi
+echo "✔️ COSMIC Store pode consultar o catálogo, mas gravações na instalação Flatpak do aluno são negadas."
 
 # ==============================================================================
 # 4. PREPARAÇÃO DA PASTA DO ALUNO
@@ -273,22 +306,17 @@ for PREFS in "$HOME_ALUNO/.config/BraveSoftware/Brave-Origin/Default/Preferences
 done
 [ "$ACHOU_PREFS" -eq 0 ] && echo "⚠️ Preferences do Brave não encontrado. Abra o Brave uma vez com o usuário $USUARIO e rode de novo se quiser esse ajuste."
 
-# 4.2 Esconde a COSMIC Store do menu de aplicativos
+# 4.2 Mantém a COSMIC Store visível para consulta dos aplicativos
 LOJA_SRC="/usr/share/applications/com.system76.CosmicStore.desktop"
 LOJA_DST="$HOME_ALUNO/.local/share/applications/com.system76.CosmicStore.desktop"
+if [ -f "$LOJA_DST" ] && grep -q '^NoDisplay=true$' "$LOJA_DST"; then
+    rm -f "$LOJA_DST"
+    echo "✔️ Sobreposição que escondia a COSMIC Store removida."
+fi
 if [ -f "$LOJA_SRC" ]; then
-    mkdir -p "$HOME_ALUNO/.local/share/applications"
-    chown "$USUARIO:$USUARIO" "$HOME_ALUNO/.local" "$HOME_ALUNO/.local/share" "$HOME_ALUNO/.local/share/applications"
-    cp "$LOJA_SRC" "$LOJA_DST"
-    if grep -q '^NoDisplay=' "$LOJA_DST"; then
-        sed -i 's/^NoDisplay=.*/NoDisplay=true/' "$LOJA_DST"
-    else
-        sed -i '/^\[Desktop Entry\]/a NoDisplay=true' "$LOJA_DST"
-    fi
-    chown "$USUARIO:$USUARIO" "$LOJA_DST"
-    echo "✔️ COSMIC Store escondida do menu."
+    echo "✔️ COSMIC Store permanece visível no menu."
 else
-    echo "⚠️ .desktop da COSMIC Store não encontrado (nome pode ser outro neste sistema)."
+    echo "⚠️ Aplicativo da COSMIC Store não encontrado em $LOJA_SRC."
 fi
 
 # 4.3 Wallpaper com as informações do computador
