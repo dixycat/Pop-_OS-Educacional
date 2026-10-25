@@ -6,7 +6,8 @@
 # Uso:  gerar-sobre.sh [modelo.svg] [saida.png]
 #
 # Marcadores que devem existir como TEXTO no modelo SVG:
-#   @@OS@@   @@DE@@   @@FS@@   @@CPU@@   @@RAM@@   @@DISCO@@
+#   @@OS@@  @@DE@@  @@VERSAO@@  @@CPU@@  @@GPU@@  @@RAM@@
+#   @@DISCO@@  @@FS@@  @@EO@@ (espaço ocupado)  @@EL@@ (espaço livre)
 # ==============================================================================
 
 MODELO="${1:-/usr/share/nilce/sobre-modelo.svg}"
@@ -76,6 +77,46 @@ if [ -n "$DEV" ]; then
     esac
 fi
 
+# Versão do COSMIC (ex.: "Epoch 1"), a partir da versão do pacote cosmic-session.
+# Suposição: o número do Epoch é o número principal da versão (1.0.x = Epoch 1).
+VERSAO=""
+V=$(dpkg-query -W -f='${Version}' cosmic-session 2>/dev/null)
+V="${V#*:}"                       # remove o "epoch:" do dpkg, se houver
+MAJOR="${V%%.*}"
+[[ "$MAJOR" =~ ^[0-9]+$ ]] && VERSAO="Epoch $MAJOR"
+
+# Placa de vídeo (ex.: Intel UHD Graphics 600)
+GPU="Não detectada"
+if command -v lspci >/dev/null 2>&1; then
+    LINHA=$(LC_ALL=C lspci -mm 2>/dev/null | awk -F'"' '$2 ~ /VGA|3D|Display/ {print $4 "|" $6; exit}')
+    if [ -n "$LINHA" ]; then
+        FAB="${LINHA%%|*}"
+        MOD="${LINHA#*|}"
+        case "$FAB" in
+            *Intel*)                         FAB="Intel" ;;
+            *AMD*|*ATI*|*Advanced\ Micro*)   FAB="AMD" ;;
+            *NVIDIA*)                        FAB="NVIDIA" ;;
+        esac
+        # Fica só com o nome comercial entre colchetes, se houver
+        if [[ "$MOD" == *"["*"]"* ]]; then
+            MOD="${MOD#*\[}"
+            MOD="${MOD%%]*}"
+        fi
+        MOD="${MOD%% / *}"            # "A / B" -> "A"
+        GPU="$FAB $MOD"
+    fi
+fi
+
+# Espaço em disco da raiz. Divide por 1024^3 (como o Windows faz) e escreve "GB".
+read -r USADO LIVRE <<< "$(df -B1 --output=used,avail / | tail -1)"
+fmt_gb() { awk -v b="$1" 'BEGIN { printf "%.1f GB", b/1073741824 }' | sed 's/\./,/'; }
+EO=$(fmt_gb "$USADO")
+EL=$(fmt_gb "$LIVRE")
+
+# Limites para o texto não estourar a caixa da imagem
+CPU="${CPU:0:30}"
+GPU="${GPU:0:30}"
+
 # --- Substituição dos marcadores ---------------------------------------------
 
 # Escapa para XML e para o sed
@@ -90,7 +131,11 @@ TMP=$(mktemp --suffix=.svg)
 sed -e "s|@@\?OS@@\?|$(esc "$OS")|g" \
     -e "s|@@\?DE@@\?|$(esc "$DE")|g" \
     -e "s|@@\?FS@@\?|$(esc "$FS")|g" \
+    -e "s|@@\?VERSAO@@\?|$(esc "$VERSAO")|g" \
     -e "s|@@\?CPU@@\?|$(esc "$CPU")|g" \
+    -e "s|@@\?GPU@@\?|$(esc "$GPU")|g" \
+    -e "s|@@\?EO@@\?|$(esc "$EO")|g" \
+    -e "s|@@\?EL@@\?|$(esc "$EL")|g" \
     -e "s|@@\?RAM@@\?|$(esc "$RAM")|g" \
     -e "s|@@\?DISCO@@\?|$(esc "$DISCO")|g" \
     "$MODELO" > "$TMP"
@@ -102,7 +147,7 @@ sed -i 's/Pop!_OS Pop!_OS/Pop!_OS/g' "$TMP"
 SOBRAS=$(grep -o '@@\?[A-Z]\+@@\?' "$TMP" | sort -u | tr '\n' ' ')
 [ -n "$SOBRAS" ] && echo "⚠️ Marcadores NÃO substituídos no modelo: $SOBRAS (confira o texto no SVG)"
 
-echo "OS: $OS | DE: $DE | Disco: $FS | CPU: $CPU | RAM: $RAM | Tipo: $DISCO"
+echo "OS: $OS | DE: $DE $VERSAO | CPU: $CPU | GPU: $GPU | RAM: $RAM | Disco: $DISCO ($FS) | Ocupado: $EO | Livre: $EL"
 
 # --- Renderização -------------------------------------------------------------
 
