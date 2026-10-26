@@ -114,7 +114,7 @@ O arquivo de políticas gerenciadas é injetado em `/etc/opt/chrome/policies/man
 
 ### Geração de Ficha Técnica no Wallpaper (`gerar-sobre.sh`)
 
-O script [`gerar-sobre.sh`](file:///home/dixycat17/Documentos/Nilce%20%28Recory%29/gerar-sobre.sh) coleta as especificações reais de hardware e sistema e as renderiza diretamente sobre o template vetorial [`sobre-modelo.svg`](file:///home/dixycat17/Documentos/Nilce%20%28Recory%29/sobre-modelo.svg):
+O script [`gerar-sobre.sh`](file:///home/dixycat17/Documentos/Nilce%20%28Recory%29/gerar-sobre.sh) coleta as especificações reais de hardware e sistema e as renderiza diretamente sobre o template vetorial SVG (`/usr/share/nilce/sobre-modelo.svg`):
 
 | Marcador | Dado Extraído | Exemplo |
 | :--- | :--- | :--- |
@@ -138,7 +138,6 @@ A imagem final é compilada em `/usr/share/backgrounds/cosmic/nilce-sobre.png` u
 | :--- | :--- |
 | `deploy-nilce.sh` | Script mestre de deploy: instala dependências, Google Chrome, injeta políticas, Polkit, ACLs, wrapper C e configura o snapshot. |
 | `gerar-sobre.sh` | Coleta hardware e gera o wallpaper com a ficha técnica do computador. |
-| `sobre-modelo.svg` | Template vetorial com layout e marcadores para o papel de parede. |
 | `exportar-modelo.sh` | Compacta o snapshot, políticas e instaladores em um arquivo `.tar.gz` para replicar em outras máquinas via pendrive. |
 | `instalar-apps.sh` | Instala aplicativos educacionais Flatpak no nível do sistema (`--system`) e applets de painel COSMIC. |
 | `sala-de-aula.sh` | Ajusta resolução de monitores via `cosmic-randr`, tela de login e autologin. |
