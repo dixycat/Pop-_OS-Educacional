@@ -247,6 +247,14 @@ if command -v flatpak >/dev/null 2>&1; then
     if flatpak remote-add --system --if-not-exists flathub \
         https://dl.flathub.org/repo/flathub.flatpakrepo; then
         echo "✔️ Remoto Flathub disponível para consulta."
+        if flatpak update --system --appstream flathub; then
+            echo "✔️ Catálogo AppStream do Flathub atualizado para a COSMIC Store."
+        else
+            echo "⚠️ Flathub foi configurado, mas não consegui baixar o catálogo AppStream. Verifique a conexão e rode: sudo flatpak update --system --appstream flathub"
+        fi
+        if ! flatpak remote-ls --system flathub >/dev/null; then
+            echo "⚠️ O remoto Flathub não está acessível; a COSMIC Store pode não listar seus aplicativos."
+        fi
     else
         echo "⚠️ Não foi possível configurar o Flathub. A lista de aplicativos pode ficar vazia."
     fi
