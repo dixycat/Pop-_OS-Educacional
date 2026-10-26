@@ -10,7 +10,11 @@
 #   @@DISCO@@  @@FS@@  @@EO@@ (espaço ocupado)  @@EL@@ (espaço livre)
 # ==============================================================================
 
-MODELO="${1:-/usr/share/nilce/sobre-modelo.svg}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PADRAO_MODELO="/usr/share/nilce/sobre-modelo.svg"
+[ -f "$SCRIPT_DIR/sobre-modelo.svg" ] && PADRAO_MODELO="$SCRIPT_DIR/sobre-modelo.svg"
+
+MODELO="${1:-$PADRAO_MODELO}"
 SAIDA="${2:-/usr/share/backgrounds/cosmic/nilce-sobre.png}"
 
 [ -f "$MODELO" ] || { echo "❌ Modelo não encontrado: $MODELO"; exit 1; }
@@ -77,13 +81,14 @@ if [ -n "$DEV" ]; then
     esac
 fi
 
-# Versão do COSMIC (ex.: "Epoch 1"), a partir da versão do pacote cosmic-session.
-# Suposição: o número do Epoch é o número principal da versão (1.0.x = Epoch 1).
+# Versão exata do COSMIC (ex.: 1.11.0)
 VERSAO=""
 V=$(dpkg-query -W -f='${Version}' cosmic-session 2>/dev/null)
-V="${V#*:}"                       # remove o "epoch:" do dpkg, se houver
-MAJOR="${V%%.*}"
-[[ "$MAJOR" =~ ^[0-9]+$ ]] && VERSAO="Epoch $MAJOR"
+if [ -n "$V" ]; then
+    V="${V#*:}"                       # remove prefixo de época do dpkg, se houver
+    VERSAO="${V%%~*}"                 # extrai a versão limpa (ex.: 1.11.0)
+    VERSAO="${VERSAO%%-*}"            # remove revisões do pacote
+fi
 
 # Placa de vídeo (ex.: Intel UHD Graphics 600)
 GPU="Não detectada"

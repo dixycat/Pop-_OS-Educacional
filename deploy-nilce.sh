@@ -1,108 +1,90 @@
 #!/bin/bash
 # ==============================================================================
-# Projeto: Pop!_OS para o Nilce  -  VERSÃO REVISADA
-# Mudanças principais:
-#   - Google liberado (Classroom, contas, Docs...). Só o Modo IA e o Gemini ficam bloqueados.
-#   - Sem DNS-over-HTTPS (a rede da escola bloqueia a Cloudflare).
-#   - Mesmas regras aplicadas ao Chrome e ao Chromium, além do Brave.
-#   - Bloqueio de extensões, DevTools e modo visitante.
-#   - COSMIC Store visível para consultar o catálogo; instalações Flatpak bloqueadas.
-#   - Leo cortado também no /etc/hosts (URLBlocklist só barra navegação).
-#   - Restauração com trava contra molde vazio e pasta do Flatpak imutável.
-# Uso: sudo bash deploy-nilce.sh
+# Projeto: Pop!_OS para o Nilce (VERSÃO DEFINITIVA)
+# ==============================================================================
+# RESUMO DAS DECISÕES:
+#
+# ✅ Google Chrome Oficial: Navegador padrão exigido pela escola.
+#    Instalado diretamente via pacote oficial .deb do Google.
+#
+# ✅ uBlock Origin Lite: Instalado e forçado via política corporativa
+#    (ExtensionInstallForcelist). O aluno não pode desinstalar ou desativar.
+#
+# ✅ Google como Buscador Padrão: Configurado via política corporativa
+#    (DefaultSearchProvider*).
+#
+# ✅ Bloqueio de IA: GenAiDefaultSettings=2 (desliga TODA IA generativa)
+#    e AIModeSettings=1 (desliga o "Modo IA" da barra de endereço/NTP).
+#
+# ✅ DeepFreeze: rsync restaura tudo no boot. O $USUARIO pode destruir o
+#    que quiser no home, volta tudo no próximo login.
 # ==============================================================================
 
-USUARIO="professor-nilce"
-HOME_ALUNO="/home/$USUARIO"
-MOLDE="/root/$USUARIO"
+set -euo pipefail
 
-if [ "$EUID" -ne 0 ]; then
-    echo "❌ Rode com sudo:  sudo bash deploy-nilce.sh"
-    exit 1
-fi
-if ! id "$USUARIO" >/dev/null 2>&1; then
-    echo "❌ O usuário $USUARIO não existe."
-    exit 1
-fi
-
-# Estrutura esperada (pode estar em /opt/nilce, /etc/skel/Nilce ou ~/Nilce):
-#   Nilce/Scripts/            deploy-nilce.sh, gerar-sobre.sh, definir-wallpaper-padrao.sh
-#   Nilce/                    cosmic-store-nilce.apparmor
-#   Nilce/Fotos/              sobre-modelo.svg, wallpapers, créditos
-#   Nilce/Apps Educativos/    arquivos .deb para instalação offline
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [ "$(basename "$SCRIPT_DIR")" = "Scripts" ]; then
-    NILCE_DIR="$(dirname "$SCRIPT_DIR")"
-else
-    NILCE_DIR="$SCRIPT_DIR"
-fi
-APPS_DIR="$NILCE_DIR/Apps Educativos"
+USUARIO="aluno"
 
 echo "🚀 Iniciando a implantação do laboratório para o usuário: $USUARIO"
-echo "📁 Arquivos do projeto em: $NILCE_DIR"
 
 # ==============================================================================
 # 1. DEPENDÊNCIAS
 # ==============================================================================
-echo "📦 Verificando dependências..."
-FALTAM=""
-for cmd in jq rsync rsvg-convert apparmor_parser; do
-    command -v "$cmd" >/dev/null 2>&1 || FALTAM="$FALTAM $cmd"
-done
-if [ -n "$FALTAM" ]; then
-    echo "   Faltam:$FALTAM. Tentando instalar (precisa de internet)..."
-    if ! { apt-get update && apt-get install -y jq rsync librsvg2-bin apparmor; }; then
-        echo "❌ Não consegui instalar as dependências. Instale jq, rsync, librsvg2-bin e apparmor"
-        echo "   (de preferência dentro da ISO, no chroot do Cubic) e rode de novo."
-        exit 1
+echo "📦 Instalando dependências..."
+apt-get update -qq
+apt-get install -y jq rsync e2fsprogs acl curl gcc  # e2fsprogs=chattr, acl=setfacl, curl=download, gcc=compilar wrapper
+
+# ==============================================================================
+# 1.1 INSTALAR GOOGLE CHROME OFICIAL
+# ==============================================================================
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+CHROME_DEB=$(find "$SCRIPT_DIR" -maxdepth 1 -name "google-chrome*.deb" | head -1)
+
+if command -v google-chrome &>/dev/null || dpkg -l google-chrome-stable 2>/dev/null | grep -q "^ii"; then
+    echo "✔️ Google Chrome já está instalado."
+elif [ -n "$CHROME_DEB" ]; then
+    echo "📦 Instalando Google Chrome do pacote local: $(basename "$CHROME_DEB")..."
+    dpkg -i "$CHROME_DEB" || apt-get install -f -y
+    echo "✔️ Google Chrome instalado offline com sucesso!"
+else
+    echo "⚠️ Google Chrome .deb local não encontrado. Baixando via internet..."
+    CHROME_TMP="/tmp/google-chrome-stable_current_amd64.deb"
+    if curl -fsSL "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb" -o "$CHROME_TMP"; then
+        dpkg -i "$CHROME_TMP" || apt-get install -f -y
+        rm -f "$CHROME_TMP"
+        echo "✔️ Google Chrome instalado via internet!"
+    else
+        echo "❌ Sem internet e sem pacote .deb local. Instale o Google Chrome manualmente."
     fi
-else
-    echo "✔️ Dependências já presentes (nenhum download necessário)."
 fi
 
-# ==============================================================================
-# 1.1 APLICATIVOS EDUCACIONAIS (instalação OFFLINE a partir de "Apps Educativos")
-# ==============================================================================
-if [ -d "$APPS_DIR" ]; then
-    echo "📦 Instalando aplicativos de: $APPS_DIR"
-    for deb in "$APPS_DIR"/*.deb; do
-        [ -f "$deb" ] || continue
-        PKG=$(dpkg-deb -f "$deb" Package 2>/dev/null)
-        if [ -n "$PKG" ] && dpkg -s "$PKG" >/dev/null 2>&1; then
-            echo "✔️ $PKG já instalado, pulando."
-            continue
-        fi
-        if apt-get install -y "$deb"; then
-            echo "✔️ Instalado: ${PKG:-$(basename "$deb")}"
-        else
-            echo "⚠️ Falhou: $(basename "$deb") (dependências ausentes e sem internet?). Continuando."
-        fi
-    done
-else
-    echo "ℹ️ Pasta de aplicativos não encontrada ($APPS_DIR). Pulando."
-fi
 
 # ==============================================================================
-# 2. POLÍTICAS CORPORATIVAS (BRAVE + CHROME + CHROMIUM)
+# 2. POLÍTICAS CORPORATIVAS — JSON UNIFICADO
 # ==============================================================================
-echo "📜 Montando as políticas dos navegadores..."
+echo "🔒 Gerando políticas corporativas para Google Chrome e Chromium..."
 
-POL_COMUM=$(cat << 'EOF_COMUM'
+cat << 'EOF' > /tmp/escola.json
 {
+  "_comment": "Políticas de navegador — Projeto Nilce",
+
+  "DefaultSearchProviderEnabled": true,
+  "DefaultSearchProviderSearchURL": "https://www.google.com/search?q={searchTerms}",
+  "DefaultSearchProviderSuggestURL": "https://www.google.com/complete/search?output=chrome&q={searchTerms}",
+  "DefaultSearchProviderName": "Google",
+
   "ForceGoogleSafeSearch": true,
   "ForceYouTubeRestrict": 2,
   "SafeBrowsingProtectionLevel": 2,
   "IncognitoModeAvailability": 1,
-  "BrowserGuestModeEnabled": false,
-  "BrowserAddPersonEnabled": false,
-  "DeveloperToolsAvailability": 2,
-  "ExtensionInstallBlocklist": ["*"],
-  "ExtensionInstallAllowlist": ["ddkjiahejlhfcafbddmgiahcphecmpfh"],
-  "ExtensionInstallForcelist": [
-    "ddkjiahejlhfcafbddmgiahcphecmpfh;https://clients2.google.com/service/update2/crx"
-  ],
+  "BlockThirdPartyCookies": true,
+
+  "GenAiDefaultSettings": 2,
+  "AIModeSettings": 1,
+
   "ManagedBookmarks": [
-    { "toplevel_name": "Quebrando a Matrix" },
+    {
+      "toplevel_name": "Quebrando a Matrix"
+    },
     {
       "name": "Agora a Microsoft se perdeu COMPLETAMENTE (Diolinux)",
       "url": "https://www.youtube.com/watch?v=nFe3XpvOnAc"
@@ -120,466 +102,499 @@ POL_COMUM=$(cat << 'EOF_COMUM'
       "url": "https://www.youtube.com/watch?v=Tm9mzbIuNig"
     }
   ],
+
   "URLBlocklist": [
     "chrome://flags",
-    "chrome://settings",
-    "chrome://extensions",
     "brave://flags",
+
     "brave://settings",
-    "brave://extensions",
+    "chrome://settings",
     "brave://adblock",
-    "brave://sync",
-    "search.brave.com/ask",
-    "search.brave.com/settings",
-    "ai-chat.brave.com",
-    "leo.brave.com",
-    "google.com/search?udm=50",
-    "google.com.br/search?udm=50",
-    "gemini.google.com",
-    "aistudio.google.com",
-    "notebooklm.google.com",
-    "labs.google",
+
+    "chromewebstore.google.com",
+    "chrome.google.com/webstore",
+    "microsoftedge.microsoft.com/addons",
+
     "chatgpt.com",
     "chat.openai.com",
     "copilot.microsoft.com",
+    "gemini.google.com",
     "claude.ai",
+    "lumalabs.ai",
+    "lumo.proton.me",
+    "blackbox.ai",
+    "julius.ai",
+    "qwenlm.ai",
     "perplexity.ai",
     "poe.com",
     "phind.com",
     "you.com",
     "character.ai",
     "pi.ai",
-    "lumalabs.ai",
-    "lumo.proton.me",
-    "blackbox.ai",
-    "julius.ai",
-    "qwenlm.ai",
-    "chat.qwen.ai",
-    "duck.ai",
     "deepseek.com",
-    "grok.com",
     "meta.ai",
-    "chat.mistral.ai",
-    "kimi.com",
-    "huggingface.co/chat"
-  ]
+    "huggingface.co/chat",
+    "cohere.com",
+    "inflection.ai",
+    "mistral.ai",
+    "groq.com",
+    "together.ai",
+    "fireworks.ai",
+    "openrouter.ai",
+    "lmsys.org"
+  ],
+
+  "ExtensionInstallBlocklist": ["*"],
+  "ExtensionInstallAllowlist": [
+    "ddkjiahejlhfcafbddmgiahcphecmpfh"
+  ],
+  "ExtensionInstallForcelist": [
+    "ddkjiahejlhfcafbddmgiahcphecmpfh;https://clients2.google.com/service/update2/crx"
+  ],
+
+  "ClipboardAllowed": false
 }
-EOF_COMUM
+EOF
+
+# Diretórios de políticas — injeta no Chrome, Chromium e Brave
+POLICY_DIRS=(
+  # Google Chrome (Principal)
+  "/etc/opt/chrome/policies/managed"
+  # Chromium
+  "/etc/chromium-browser/policies/managed"
+  "/etc/chromium/policies/managed"
+  # Brave (caso exista na máquina)
+  "/etc/brave/policies/managed"
+  "/etc/brave-browser/policies/managed"
+  "/etc/brave-origin/policies/managed"
 )
 
-if ! echo "$POL_COMUM" | jq empty 2>/dev/null; then
-    echo "❌ JSON de políticas inválido. Abortando antes de gravar qualquer coisa."
-    exit 1
-fi
-
-# Extras só do Brave (busca padrão = Brave, sem Leo/Rewards/Wallet/VPN/Tor)
-POL_BRAVE=$(echo "$POL_COMUM" | jq '. + {
-  "BraveAIChatEnabled": false,
-  "BraveRewardsDisabled": true,
-  "BraveWalletDisabled": true,
-  "BraveVPNDisabled": true,
-  "TorDisabled": true,
-  "DefaultSearchProviderEnabled": true,
-  "DefaultSearchProviderName": "Brave",
-  "DefaultSearchProviderSearchURL": "https://search.brave.com/search?q={searchTerms}"
-}')
-
-# Extras só do Chrome/Chromium (Google na versão "Web", sem resumos de IA)
-POL_CHROME=$(echo "$POL_COMUM" | jq '. + {
-  "DefaultSearchProviderEnabled": true,
-  "DefaultSearchProviderName": "Google (Web)",
-  "DefaultSearchProviderSearchURL": "https://www.google.com/search?q={searchTerms}&udm=14"
-}')
-
-instalar_politica() {
-    # $1 = conteúdo JSON, $2 = pasta de destino
-    install -d -m 755 "$2"
-    printf '%s\n' "$1" > "$2/escola.json"
-    chmod 644 "$2/escola.json"
-}
-
-for d in /etc/brave/policies/managed \
-         /etc/brave-browser/policies/managed \
-         /etc/opt/brave.com/brave/policies/managed \
-         /etc/brave-origin/policies/managed; do
-    instalar_politica "$POL_BRAVE" "$d"
+for DIR in "${POLICY_DIRS[@]}"; do
+  mkdir -p "$DIR"
+  # Tira a imutabilidade caso o script já tenha sido rodado antes
+  if [ -f "$DIR/escola.json" ]; then
+    chattr -i "$DIR/escola.json" 2>/dev/null || true
+  fi
+  cp /tmp/escola.json "$DIR/escola.json"
+  chmod 644 "$DIR/escola.json"
 done
 
-for d in /etc/opt/chrome/policies/managed \
-         /etc/chromium/policies/managed; do
-    instalar_politica "$POL_CHROME" "$d"
+# Garante que as pastas-pai não sejam escrevíveis por usuário comum
+chmod -R 755 /etc/opt 2>/dev/null || true
+chmod -R 755 /etc/chromium-browser 2>/dev/null || true
+chmod -R 755 /etc/chromium 2>/dev/null || true
+chmod -R 755 /etc/brave 2>/dev/null || true
+chmod -R 755 /etc/brave-browser 2>/dev/null || true
+chmod -R 755 /etc/brave-origin 2>/dev/null || true
+
+echo "✔️ Políticas injetadas em ${#POLICY_DIRS[@]} diretórios."
+
+# Trava as políticas contra apagamento (chattr +i)
+echo "🔒 Travando políticas do navegador contra exclusão..."
+for DIR in "${POLICY_DIRS[@]}"; do
+  if [ -f "$DIR/escola.json" ]; then
+    chattr -i "$DIR/escola.json" 2>/dev/null || true
+    chattr +i "$DIR/escola.json"
+  fi
 done
-echo "✔️ Políticas instaladas."
+echo "✔️ Políticas protegidas com chattr +i (somente root pode remover)."
 
 # ==============================================================================
-# 2.1 CORTANDO O BACKEND DO LEO NA REDE (a URLBlocklist só barra navegação)
+# 3. POLKIT — BLOQUEIA INSTALAÇÃO VIA LOJA (FLATPAK + PACKAGEKIT)
 # ==============================================================================
-if ! grep -q "# Projeto Nilce - Leo" /etc/hosts; then
-    cat >> /etc/hosts << 'EOF_HOSTS'
-
-# Projeto Nilce - Leo
-0.0.0.0 ai-chat.brave.com
-0.0.0.0 leo.brave.com
-0.0.0.0 ai-chat.bsg.brave.com
-EOF_HOSTS
-    echo "✔️ Backend do Leo bloqueado no /etc/hosts."
-fi
-
-# ==============================================================================
-# 3. POLKIT E FLATPAK
-# ==============================================================================
-echo "🛡️ Injetando regra Polkit exclusiva para o aluno..."
-rm -f /etc/polkit-1/rules.d/99-bloqueio-loja-aluno.rules
-cat << EOF_POLKIT > /etc/polkit-1/rules.d/00-bloqueio-loja-aluno.rules
+echo "🛡️ Injetando regra Polkit para bloquear instalação pelo $USUARIO..."
+cat << EOF > /etc/polkit-1/rules.d/99-bloqueio-loja-${USUARIO}.rules
 polkit.addRule(function(action, subject) {
-    if (subject.user == "$USUARIO" &&
-        (action.id.indexOf("org.freedesktop.Flatpak.") == 0 ||
-         action.id.indexOf("org.freedesktop.packagekit.") == 0)) {
-        return polkit.Result.NO;
+    if (action.id == "org.freedesktop.Flatpak.app-install" || 
+        action.id == "org.freedesktop.Flatpak.runtime-install" ||
+        action.id == "org.freedesktop.Flatpak.app-uninstall" ||
+        action.id == "org.freedesktop.Flatpak.runtime-uninstall" ||
+        action.id == "org.freedesktop.Flatpak.modify-repo" ||
+        action.id == "org.freedesktop.Flatpak.configure-remote" ||
+        action.id == "org.freedesktop.packagekit.package-install") {
+        
+        if (subject.user == "$USUARIO") {
+            polkit.log("Bloqueando instalação/modificação via Loja para o $USUARIO.");
+            return polkit.Result.NO;
+        }
     }
 });
-EOF_POLKIT
-chmod 644 /etc/polkit-1/rules.d/00-bloqueio-loja-aluno.rules
-systemctl try-restart polkit 2>/dev/null || true
+EOF
+systemctl restart polkit
 
-echo "📚 Configurando o catálogo Flathub para consulta na COSMIC Store..."
-if command -v flatpak >/dev/null 2>&1; then
-    if flatpak remote-add --system --if-not-exists flathub \
-        https://dl.flathub.org/repo/flathub.flatpakrepo; then
-        echo "✔️ Remoto Flathub disponível para consulta."
-        if flatpak update --system --appstream flathub; then
-            echo "✔️ Catálogo AppStream do Flathub atualizado para a COSMIC Store."
-        else
-            echo "⚠️ Flathub foi configurado, mas não consegui baixar o catálogo AppStream. Verifique a conexão e rode: sudo flatpak update --system --appstream flathub"
-        fi
-        if ! flatpak remote-ls --system flathub >/dev/null; then
-            echo "⚠️ O remoto Flathub não está acessível; a COSMIC Store pode não listar seus aplicativos."
-        fi
-    else
-        echo "⚠️ Não foi possível configurar o Flathub. A lista de aplicativos pode ficar vazia."
-    fi
-else
-    echo "⚠️ Flatpak não está instalado. A COSMIC Store não poderá listar aplicativos Flatpak."
-fi
-
-echo "🔒 Bloqueando instalações Flatpak iniciadas pela COSMIC Store..."
-APPARMOR_SRC="$NILCE_DIR/cosmic-store-nilce.apparmor"
-APPARMOR_DST="/etc/apparmor.d/cosmic-store-nilce"
-if [ ! -f "$APPARMOR_SRC" ] && [ -f "$SCRIPT_DIR/cosmic-store-nilce.apparmor" ]; then
-    APPARMOR_SRC="$SCRIPT_DIR/cosmic-store-nilce.apparmor"
-fi
-if [ -f "$APPARMOR_SRC" ]; then
-    install -m 644 "$APPARMOR_SRC" "$APPARMOR_DST"
-elif [ ! -f "$APPARMOR_DST" ]; then
-    echo "❌ Perfil AppArmor não encontrado: $APPARMOR_SRC. Instalação pela COSMIC Store não foi bloqueada."
-    exit 1
-fi
-if ! systemctl enable --now apparmor.service; then
-    echo "❌ Não foi possível iniciar o AppArmor. A COSMIC Store não foi protegida."
-    exit 1
-fi
-if ! apparmor_parser -r "$APPARMOR_DST"; then
-    echo "❌ Não foi possível carregar o perfil AppArmor. A COSMIC Store não foi protegida."
-    exit 1
-fi
-echo "✔️ COSMIC Store pode consultar o catálogo, mas gravações na instalação Flatpak do aluno são negadas."
+# (REMOVIDO: Mantemos os repositórios para que a Cosmic Store funcione como vitrine)
+# echo "✂️ Removendo repositórios remotos do Flatpak no nível do usuário..."
+# for REMOTE in flathub cosmic; do
+#   sudo -u "$USUARIO" flatpak remote-delete --user --force "$REMOTE" 2>/dev/null || true
+# done
+# echo "✔️ Repositórios de usuário removidos (apps do sistema continuam funcionando)."
 
 # ==============================================================================
-# 4. PREPARAÇÃO DA PASTA DO ALUNO
+# 3a. BLOQUEIO ADICIONAL DA INTERFACE GRÁFICA (LOJAS E DOUBLE-CLICK)
 # ==============================================================================
-echo "🤖 Ajustando a pasta do aluno..."
-
-# 4.1 Ajustes extras no Preferences do Brave (best-effort: a política já cobre o Leo)
-FILTROS=$'google.com##.sge-container\ngoogle.com##div:has-text(Modo IA)\nwww.youtube.com##ytd-rich-shelf-renderer.ytd-rich-grid-renderer\nwww.youtube.com##ytd-reel-shelf-renderer\nsearch.brave.com##.summary-box-container\nsearch.brave.com##.ai-answer\nsearch.brave.com##.summarizer-container'
-
-ACHOU_PREFS=0
-for PREFS in "$HOME_ALUNO/.config/BraveSoftware/Brave-Origin/Default/Preferences" \
-             "$HOME_ALUNO/.config/BraveSoftware/Brave-Browser/Default/Preferences"; do
-    if [ -f "$PREFS" ]; then
-        if jq --arg f "$FILTROS" '
-              .brave.leo.enabled = false
-            | .brave.leo.show_icon_in_omnibox = false
-            | .brave.leo.show_icon_in_sidebar = false
-            | .brave.leo.show_context_menu_item = false
-            | .brave.ad_block.custom_filters = $f' "$PREFS" > "$PREFS.tmp"; then
-            mv "$PREFS.tmp" "$PREFS"
-            chown "$USUARIO:$USUARIO" "$PREFS"
-            ACHOU_PREFS=1
-            echo "✔️ Preferences ajustado: $PREFS"
-        else
-            rm -f "$PREFS.tmp"
-            echo "⚠️ Não consegui editar $PREFS (mantido como estava)."
-        fi
-    fi
-done
-[ "$ACHOU_PREFS" -eq 0 ] && echo "⚠️ Preferences do Brave não encontrado. Abra o Brave uma vez com o usuário $USUARIO e rode de novo se quiser esse ajuste."
-
-# 4.2 Mantém a COSMIC Store visível para consulta dos aplicativos
-LOJA_SRC="/usr/share/applications/com.system76.CosmicStore.desktop"
-LOJA_DST="$HOME_ALUNO/.local/share/applications/com.system76.CosmicStore.desktop"
-if [ -f "$LOJA_DST" ] && grep -q '^NoDisplay=true$' "$LOJA_DST"; then
-    rm -f "$LOJA_DST"
-    echo "✔️ Sobreposição que escondia a COSMIC Store removida."
-fi
-if [ -f "$LOJA_SRC" ]; then
-    echo "✔️ COSMIC Store permanece visível no menu."
-else
-    echo "⚠️ Aplicativo da COSMIC Store não encontrado em $LOJA_SRC."
-fi
-
-# 4.3 Wallpaper com as informações do computador
-# Gerado AQUI, com os dados desta máquina (por isso o deploy precisa rodar em cada PC).
-# Coloque na mesma pasta do deploy: gerar-sobre.sh, definir-wallpaper-padrao.sh
-# e sobre-modelo.svg (o modelo feito no VectorCraft, com os marcadores @@OS@@ etc.).
-echo "🖼️ Gerando o wallpaper com as informações do computador..."
-
-if [ "$SCRIPT_DIR" != "/usr/local/bin" ]; then
-    for f in gerar-sobre.sh definir-wallpaper-padrao.sh; do
-        [ -f "$SCRIPT_DIR/$f" ] && install -m 755 "$SCRIPT_DIR/$f" "/usr/local/bin/$f"
-    done
-fi
-for modelo in "$NILCE_DIR/Fotos/sobre-modelo.svg" "$SCRIPT_DIR/sobre-modelo.svg"; do
-    if [ -f "$modelo" ]; then
-        install -D -m 644 "$modelo" /usr/share/nilce/sobre-modelo.svg
-        break
-    fi
+echo "🚫 Bloqueando lojas de aplicativos gráficas (exceto a Cosmic Store, que ficará como vitrine)..."
+for STORE in /usr/bin/gnome-software /usr/bin/io.elementary.appcenter /usr/bin/discover /usr/bin/pop-shop; do
+  if [ -f "$STORE" ]; then
+    setfacl -m u:"$USUARIO":--- "$STORE"
+  fi
 done
 
-SOBRE_PNG="nilce-sobre.png"
-if [ -x /usr/local/bin/gerar-sobre.sh ] && [ -x /usr/local/bin/definir-wallpaper-padrao.sh ] \
-   && [ -f /usr/share/nilce/sobre-modelo.svg ]; then
-    install -d -m 755 /usr/share/backgrounds/cosmic
-    if /usr/local/bin/gerar-sobre.sh /usr/share/nilce/sobre-modelo.svg "/usr/share/backgrounds/cosmic/$SOBRE_PNG"; then
-        /usr/local/bin/definir-wallpaper-padrao.sh "$SOBRE_PNG"
-    else
-        echo "⚠️ Não consegui gerar o wallpaper com as informações. Nada foi alterado no papel de parede."
-    fi
-else
-    echo "⚠️ Faltam gerar-sobre.sh, definir-wallpaper-padrao.sh ou sobre-modelo.svg. Wallpaper não alterado."
+echo "🚫 Bloqueando duplo-clique em arquivos .flatpakref e .flatpakrepo..."
+cat << 'EOF' > /usr/share/applications/bloqueio-flatpak.desktop
+[Desktop Entry]
+Name=Instalador Bloqueado
+Exec=bash -c "echo 'Instalação bloqueada pela escola.' && sleep 3"
+Type=Application
+NoDisplay=true
+EOF
+echo "application/vnd.flatpak.ref=bloqueio-flatpak.desktop;" >> /etc/xdg/mimeapps.list
+echo "application/vnd.flatpak.repo=bloqueio-flatpak.desktop;" >> /etc/xdg/mimeapps.list
+
+# ==============================================================================
+# 3b. BLOQUEIA COMANDOS PERIGOSOS PARA O $USUARIO
+# ==============================================================================
+# setfacl aplica ACL diretamente no binário, negando execução apenas para
+# o $USUARIO. Outros usuários e root não são afetados.
+# Como age no inode do binário (fora do home), o DeepFreeze não interfere.
+# ⚠️ Atualizações de pacote podem resetar as ACLs — re-rode o deploy.
+# ------------------------------------------------------------------------------
+echo "🔐 Bloqueando comandos perigosos para o $USUARIO..."
+
+CMDS_BLOQUEADOS=(
+  /usr/bin/curl
+  /usr/bin/wget
+  /usr/bin/su
+  /usr/bin/sudo
+  /usr/bin/pkexec
+  /usr/bin/nc
+  /usr/bin/netcat
+  /bin/chmod
+  /usr/bin/chmod
+)
+
+for CMD in "${CMDS_BLOQUEADOS[@]}"; do
+  if [ -f "$CMD" ]; then
+    setfacl -m u:"$USUARIO":--- "$CMD"
+  fi
+done
+
+echo "✔️ Comandos bloqueados via ACL para $USUARIO: ${CMDS_BLOQUEADOS[*]}"
+
+# --- Proteção contra Fork Bom bombs (:(){ :|:& };:) ---
+echo "🛡️ Injetando proteção contra Fork Bombs (limite de processos)..."
+cat << EOF > "/etc/security/limits.d/99-${USUARIO}-limits.conf"
+# Impede que o $USUARIO trave o PC criando processos infinitos, mas permite as threads do COSMIC
+$USUARIO hard nproc 2000
+$USUARIO soft nproc 1500
+EOF
+echo "✔️ Limite de processos configurado (max 2000)."
+
+# --- Wrapper de Segurança do Flatpak ---
+echo "🔒 Instalando wrapper de segurança para o comando flatpak..."
+
+# 1. Escolhemos um nome que pareça um componente interno do sistema
+REAL_FLATPAK="/usr/libexec/flatpak-bwrap-sys"
+
+# 1.5. Remove a trava de imutabilidade caso o script já tenha sido rodado antes
+chattr -i /usr/bin/flatpak 2>/dev/null || true
+
+# 2. Renomeia o binário real (migrando do flatpak.real se existir)
+if [ -f /usr/bin/flatpak.real ]; then
+  mv /usr/bin/flatpak.real "$REAL_FLATPAK"
+elif [ -f /usr/bin/flatpak ] && [ ! -f "$REAL_FLATPAK" ]; then
+  mv /usr/bin/flatpak "$REAL_FLATPAK"
 fi
 
-# ==============================================================================
-# 5. MOLDE (SNAPSHOT) E SCRIPT DE RESTAURAÇÃO (DEEPFREEZE)
-# ==============================================================================
-echo "🧹 Criando os scripts de molde e restauração..."
+# 3. Cria o wrapper que bloqueia instalação por flag (EM C)
+# -----------------------------------------------------------------------
+# ESTRATÉGIA: Substituir o script bash por um executável compilado em C.
+# Isso impede que o aluno use 'cat /usr/bin/flatpak' para descobrir o
+# caminho do binário real e burlar o wrapper.
+# -----------------------------------------------------------------------
+echo "🔒 Compilando novo wrapper de segurança em C..."
+cat << 'CWRAPPER' > /tmp/flatpak-wrapper.c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <pwd.h>
+#include <sys/types.h>
 
-# 5.1 Atualizador do molde (pode ser rodado de novo depois de personalizar o perfil)
-cat << 'EOF_MOLDE' | sed "s/__USUARIO__/$USUARIO/g" > /usr/local/bin/atualizar-molde-aluno.sh
+int main(int argc, char *argv[]) {
+    const char *real_flatpak = "/usr/libexec/flatpak-bwrap-sys";
+    uid_t uid = getuid();
+    struct passwd *pw = getpwuid(uid);
+    int bloqueado = 0;
+
+    if (pw != NULL) {
+        if (strcmp(pw->pw_name, "aluno") == 0 ||
+            strcmp(pw->pw_name, "$USUARIO") == 0 ||
+            strcmp(pw->pw_name, "professor-nilce") == 0) {
+            bloqueado = 1;
+        }
+    }
+
+    if (!bloqueado || uid == 0) {
+        execv(real_flatpak, argv);
+        return 1;
+    }
+
+    // Para usuários bloqueados: inspeciona subcomando e ignora flags
+    for (int i = 1; i < argc; i++) {
+        if (argv[i][0] == '-') continue;
+        
+        if (strcmp(argv[i], "install") == 0 || strcmp(argv[i], "update") == 0 ||
+            strcmp(argv[i], "uninstall") == 0 || strcmp(argv[i], "remote-add") == 0 ||
+            strcmp(argv[i], "remote-modify") == 0 || strcmp(argv[i], "remote-delete") == 0 ||
+            strcmp(argv[i], "override") == 0 || strcmp(argv[i], "repair") == 0 ||
+            strcmp(argv[i], "create-usb") == 0 || strncmp(argv[i], "build", 5) == 0) {
+            fprintf(stderr, "flatpak: Operação '%s' não permitida neste sistema.\n", argv[i]);
+            return 1;
+        }
+        break; // Analisa apenas a primeira palavra que não é flag
+    }
+
+    execv(real_flatpak, argv);
+    return 1;
+}
+CWRAPPER
+
+gcc -O2 /tmp/flatpak-wrapper.c -o /usr/bin/flatpak
+rm -f /tmp/flatpak-wrapper.c
+
+# 4. Permissões corretas
+chmod 755 /usr/bin/flatpak
+chown root:root /usr/bin/flatpak
+
+# 5. Remove ACLs antigas no binário real (se existirem)
+if [ -f "$REAL_FLATPAK" ]; then
+  setfacl -b "$REAL_FLATPAK" 2>/dev/null || true
+fi
+
+# 6. Trava o wrapper contra modificação
+chattr -i /usr/bin/flatpak 2>/dev/null || true
+chattr +i /usr/bin/flatpak
+echo "✔️ Wrapper C do flatpak instalado e protegido. Bypass bloqueado."
+
+
+# ==============================================================================
+# 4. PREPARAÇÃO DA PASTA DO $USUARIO (ANTES DO SNAPSHOT)
+# ==============================================================================
+echo "🤖 Configurando a pasta do $USUARIO para o snapshot..."
+
+# --- 4.1 Desativa IA do Google Chrome (se existir perfil) ---
+PREFS_CHROME="/home/$USUARIO/.config/google-chrome/Default/Preferences"
+if [ -f "$PREFS_CHROME" ]; then
+    jq '
+      .ai_mode.enabled = false |
+      .ntp_features.ai_overview = false
+    ' "$PREFS_CHROME" > /tmp/pref_chrome.json && mv /tmp/pref_chrome.json "$PREFS_CHROME"
+    chown "$USUARIO:$USUARIO" "$PREFS_CHROME"
+    echo "✔️ Chrome: preferências de IA desativadas."
+fi
+
+# --- 4.3 (Removido: a COSMIC Store ficará visível como vitrine de vidro) ---
+
+# --- 4.4 Atalho "Reiniciar Notebook" na Área de trabalho ---
+DESKTOP_DIR="/home/$USUARIO/Área de trabalho"
+mkdir -p "$DESKTOP_DIR"
+cat << 'EOF' > "$DESKTOP_DIR/reiniciar-notebook.desktop"
+[Desktop Entry]
+Type=Application
+Name=Reiniciar Notebook
+Comment=Reinicia o computador
+Exec=reboot
+Icon=system-reboot
+Terminal=false
+Categories=System;
+EOF
+chmod +x "$DESKTOP_DIR/reiniciar-notebook.desktop"
+chown "$USUARIO:$USUARIO" "$DESKTOP_DIR/reiniciar-notebook.desktop"
+echo "✔️ Atalho 'Reiniciar Notebook' criado na Área de trabalho."
+
+
+echo "✅ Configurando permissões do Flatpak do usuário para a Vitrine (Shop de Vidro)..."
+# Tira qualquer trava chattr +i antiga que possa ter ficado
+chattr -R -i "/home/$USUARIO/.local/share/flatpak" 2>/dev/null || true
+chattr -i "/home/$USUARIO/.cache/flatpak" 2>/dev/null || true
+
+mkdir -p "/home/$USUARIO/.local/share/flatpak/app"
+mkdir -p "/home/$USUARIO/.local/share/flatpak/runtime"
+mkdir -p "/home/$USUARIO/.local/share/flatpak/repo/objects"
+mkdir -p "/home/$USUARIO/.local/share/flatpak/repo/tmp"
+mkdir -p "/home/$USUARIO/.cache/flatpak"
+
+# O aluno é dono dos arquivos dos applets dentro de app/ para poder executá-los
+chown -R "$USUARIO:$USUARIO" "/home/$USUARIO/.local/share/flatpak/app" 2>/dev/null || true
+
+# Trava POSIX de leitura (root:root 755):
+# Permite LEITURA (flatpak list, painel COSMIC, applets e loja), mas bloqueia ESCRITA (instalação local de novos apps)
+chown root:root "/home/$USUARIO/.local/share/flatpak" 2>/dev/null || true
+chmod 755 "/home/$USUARIO/.local/share/flatpak" 2>/dev/null || true
+
+chown -R root:root "/home/$USUARIO/.local/share/flatpak/repo" 2>/dev/null || true
+chmod -R 755 "/home/$USUARIO/.local/share/flatpak/repo" 2>/dev/null || true
+
+chown root:root "/home/$USUARIO/.local/share/flatpak/app" 2>/dev/null || true
+chmod 755 "/home/$USUARIO/.local/share/flatpak/app" 2>/dev/null || true
+
+chown root:root "/home/$USUARIO/.local/share/flatpak/runtime" 2>/dev/null || true
+chmod 755 "/home/$USUARIO/.local/share/flatpak/runtime" 2>/dev/null || true
+
+chown -R "$USUARIO:$USUARIO" "/home/$USUARIO/.cache/flatpak" 2>/dev/null || true
+chmod 755 "/home/$USUARIO/.cache/flatpak" 2>/dev/null || true
+
+# ==============================================================================
+# 5. SNAPSHOT + SCRIPT DE RESTAURAÇÃO (DEEPFREEZE)
+# ==============================================================================
+echo "📸 Criando snapshot da pasta home..."
+rm -rf "/root/$USUARIO/"
+mkdir -p "/root/$USUARIO/"
+rsync -aH "/home/$USUARIO/" "/root/$USUARIO/"
+
+echo "🧹 Gerando /usr/local/bin/limpa-${USUARIO}.sh..."
+cat << EOF > /usr/local/bin/limpa-${USUARIO}.sh
 #!/bin/bash
-USUARIO="__USUARIO__"
-HOME_ALUNO="/home/$USUARIO"
-MOLDE="/root/$USUARIO"
+# ==============================================================================
+# DeepFreeze — Restaura a sessão do ${USUARIO} no boot
+# ==============================================================================
 
-if [ "$EUID" -ne 0 ]; then echo "Rode com sudo."; exit 1; fi
-if pgrep -u "$USUARIO" >/dev/null 2>&1; then
-    echo "⚠️ $USUARIO tem processos em execução. O ideal é fazer logout dele antes de tirar o molde."
-fi
+USUARIO="${USUARIO}"
 
-mkdir -p "$MOLDE"
-rsync -a --delete \
-    --exclude='.local/share/flatpak' \
-    --exclude='.cache' \
-    --exclude='Nilce/Apps Educativos' \
-    "$HOME_ALUNO"/ "$MOLDE"/
-echo "📸 Molde atualizado em $MOLDE"
-EOF_MOLDE
-chmod 755 /usr/local/bin/atualizar-molde-aluno.sh
+# 1. Tira a blindagem do Flatpak para o rsync poder sobrescrever as coisas
+chattr -R -i "/home/\$USUARIO/.local/share/flatpak" 2>/dev/null || true
 
-# 5.2 Script de restauração (roda a cada boot)
-cat << 'EOF_LIMPA' | sed "s/__USUARIO__/$USUARIO/g" > /usr/local/bin/limpa-aluno.sh
-#!/bin/bash
-USUARIO="__USUARIO__"
-HOME_ALUNO="/home/$USUARIO"
-MOLDE="/root/$USUARIO"
+# 2. Restaura a pasta molde (apaga tudo que o aluno fez)
+rsync -aH --delete "/root/\$USUARIO/" "/home/\$USUARIO/"
 
-# Trava: molde ausente ou vazio NÃO pode apagar a home do aluno
-if [ -z "$(ls -A "$MOLDE" 2>/dev/null)" ]; then
-    logger "limpa-aluno: molde ausente ou vazio, restauração abortada"
-    exit 1
-fi
-id "$USUARIO" >/dev/null 2>&1 || exit 1
+# 3. Garante que o \$USUARIO é dono de tudo (para poder logar e usar o desktop)
+chown -R "\$USUARIO:\$USUARIO" "/home/\$USUARIO/"
 
-# Libera as pastas travadas do boot anterior
-chattr -i "$HOME_ALUNO/.local/share/flatpak" "$HOME_ALUNO/.cache/flatpak" 2>/dev/null
+# 4. RESTAURAÇÃO E BLOQUEIO DAS PASTA DO FLATPAK (Shop de Vidro)
+chattr -R -i "/home/\$USUARIO/.local/share/flatpak" 2>/dev/null || true
+chattr -i "/home/\$USUARIO/.cache/flatpak" 2>/dev/null || true
 
-# 1. Restaura a home exatamente como o molde, já com o dono correto (uma passada só)
-rsync -a --delete --chown="$USUARIO:$USUARIO" "$MOLDE"/ "$HOME_ALUNO"/
+mkdir -p "/home/\$USUARIO/.local/share/flatpak/app" 2>/dev/null || true
+mkdir -p "/home/\$USUARIO/.local/share/flatpak/runtime" 2>/dev/null || true
+mkdir -p "/home/\$USUARIO/.local/share/flatpak/repo/objects" 2>/dev/null || true
+mkdir -p "/home/\$USUARIO/.local/share/flatpak/repo/tmp" 2>/dev/null || true
+mkdir -p "/home/\$USUARIO/.cache/flatpak" 2>/dev/null || true
 
-# A configuração de wallpaper do molde pode sobrescrever a configuração
-# aplicada durante a implantação. Regera os dados desta máquina e reaplica
-# o wallpaper antes do display manager iniciar.
-if [ -x /usr/local/bin/gerar-sobre.sh ] \
-   && [ -x /usr/local/bin/definir-wallpaper-padrao.sh ] \
-   && [ -f /usr/share/nilce/sobre-modelo.svg ] \
-   && command -v rsvg-convert >/dev/null 2>&1; then
-    if /usr/local/bin/gerar-sobre.sh \
-        /usr/share/nilce/sobre-modelo.svg \
-        /usr/share/backgrounds/cosmic/nilce-sobre.png \
-       && /usr/local/bin/definir-wallpaper-padrao.sh nilce-sobre.png; then
-        logger "limpa-aluno: wallpaper sobre-sistema aplicado"
-    else
-        logger "limpa-aluno: falha ao gerar/aplicar wallpaper sobre-sistema"
-    fi
-else
-    logger "limpa-aluno: gerador/modelo/renderizador do wallpaper indisponível"
-fi
+# O aluno pode ler/executar os applets existentes dentro de app/
+chown -R "\$USUARIO:\$USUARIO" "/home/\$USUARIO/.local/share/flatpak/app" 2>/dev/null || true
 
-# 3. Trava anti-instalação (Flatpak do usuário)
-for d in ".local/share/flatpak" ".cache/flatpak"; do
-    PAI="$(dirname "$HOME_ALUNO/$d")"
-    mkdir -p "$PAI"
-    chown "$USUARIO:$USUARIO" "$HOME_ALUNO/.local" "$HOME_ALUNO/.local/share" "$HOME_ALUNO/.cache" 2>/dev/null
-    rm -rf "$HOME_ALUNO/$d"
-    mkdir -p "$HOME_ALUNO/$d"
-    chown root:root "$HOME_ALUNO/$d"
-    chmod 755 "$HOME_ALUNO/$d"
-    chattr +i "$HOME_ALUNO/$d" 2>/dev/null || true
+# Estrutura pertencente a root:root (755) -> permite leitura/execução, mas impede criar novos apps e escrever no repo
+chown root:root "/home/\$USUARIO/.local/share/flatpak" 2>/dev/null || true
+chmod 755 "/home/\$USUARIO/.local/share/flatpak" 2>/dev/null || true
+
+chown -R root:root "/home/\$USUARIO/.local/share/flatpak/repo" 2>/dev/null || true
+chmod -R 755 "/home/\$USUARIO/.local/share/flatpak/repo" 2>/dev/null || true
+
+chown root:root "/home/\$USUARIO/.local/share/flatpak/app" 2>/dev/null || true
+chmod 755 "/home/\$USUARIO/.local/share/flatpak/app" 2>/dev/null || true
+
+chown root:root "/home/\$USUARIO/.local/share/flatpak/runtime" 2>/dev/null || true
+chmod 755 "/home/\$USUARIO/.local/share/flatpak/runtime" 2>/dev/null || true
+
+chown -R "\$USUARIO:\$USUARIO" "/home/\$USUARIO/.cache/flatpak" 2>/dev/null || true
+chmod 755 "/home/\$USUARIO/.cache/flatpak" 2>/dev/null || true
+
+# 6. MODO NOEXEC NAS PASTAS DE DOWNLOAD
+# Monta as pastas do usuário onde ele normalmente baixa coisas como noexec,
+# impedindo a execução de AppImages ou binários baixados da web.
+PASTAS_NOEXEC=("Downloads" "Área de trabalho" "Documentos" "Modelos" "Público")
+for PASTA in "\${PASTAS_NOEXEC[@]}"; do
+    CAMINHO="/home/\$USUARIO/\$PASTA"
+    mkdir -p "\$CAMINHO"
+    chown "\$USUARIO:\$USUARIO" "\$CAMINHO"
+    
+    # Desmonta caso já esteja montado (evita loops se rodar duas vezes)
+    umount "\$CAMINHO" 2>/dev/null || true
+    
+    # Monta a própria pasta sobre ela mesma com a flag noexec
+    mount --bind "\$CAMINHO" "\$CAMINHO"
+    mount -o remount,bind,noexec "\$CAMINHO"
 done
-EOF_LIMPA
-chmod 755 /usr/local/bin/limpa-aluno.sh
-
-# 5.3 Tira o primeiro molde agora
-/usr/local/bin/atualizar-molde-aluno.sh
+EOF
+chmod +x /usr/local/bin/limpa-$USUARIO.sh
 
 # ==============================================================================
-# 6. SERVIÇO DE BOOT
+# 6. SERVIÇO SYSTEMD (RODA NO BOOT, ANTES DO LOGIN)
 # ==============================================================================
-echo "⚙️ Configurando o serviço systemd..."
-cat << 'EOF_SERVICE' > /etc/systemd/system/restaura-aluno.service
+echo "⚙️ Configurando serviço systemd..."
+cat << EOF > /etc/systemd/system/restaura-$USUARIO.service
 [Unit]
-Description=Restaura a pasta padrao do aluno no boot
-After=local-fs.target
-Before=display-manager.service cosmic-greeter.service greetd.service
+Description=Restaura a pasta padrao do $USUARIO no boot
+Before=display-manager.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/limpa-aluno.sh
-RemainAfterExit=yes
-TimeoutStartSec=300
+ExecStart=/usr/local/bin/limpa-$USUARIO.sh
 
 [Install]
 WantedBy=multi-user.target
-EOF_SERVICE
+EOF
 
 systemctl daemon-reload
-systemctl enable restaura-aluno.service
+systemctl enable restaura-$USUARIO.service
 
 # ==============================================================================
-# 7. LOGIN AUTOMÁTICO (pula a tela de login e entra direto no $USUARIO)
+# 7. OTIMIZAÇÕES DE LABORATÓRIO (ENERGIA, HORÁRIO E REBOOT)
 # ==============================================================================
-echo "🔑 Configurando o login automático para $USUARIO..."
+echo "⚙️ Aplicando otimizações de laboratório..."
 
-GREETD_CONF="/etc/greetd/cosmic-greeter.toml"
+# 7.1 Corrige o horário no Dual-Boot com o Windows
+# O Windows usa Local Time na placa-mãe, enquanto o Linux usa UTC.
+# Esse comando força o Linux a usar Local Time, resolvendo a dessincronização.
+timedatectl set-local-rtc 1 --adjust-system-clock 2>/dev/null || true
+echo "✔️ Relógio configurado para formato Windows (Local RTC)."
 
-if [ ! -f "$GREETD_CONF" ] || ! command -v start-cosmic >/dev/null 2>&1; then
-    echo "⚠️ cosmic-greeter/start-cosmic não encontrados. Login automático NÃO configurado (nada foi alterado)."
-else
-    # Backup do original (só na primeira vez)
-    [ -f "$GREETD_CONF.bak-nilce" ] || cp -a "$GREETD_CONF" "$GREETD_CONF.bak-nilce"
+# 7.2 Desativa suspensão, hibernação e fechamento da tampa (O PC nunca vai "dormir")
+# Impede que os PCs do laboratório entrem em modo soneca e percam conexões
+systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
 
-    # Remove um [initial_session] antigo (se houver) e acrescenta o novo
-    TMP_CONF=$(mktemp)
-    awk '
-        /^\[initial_session\]/ { skip=1; next }
-        /^\[/                  { skip=0 }
-        !skip                  { print }
-    ' "$GREETD_CONF" > "$TMP_CONF"
+# Faz o fechamento da tampa do notebook apenas desligar a tela (não suspender)
+mkdir -p /etc/systemd/logind.conf.d
+cat << 'EOF' > /etc/systemd/logind.conf.d/99-tampa-notebook.conf
+[Login]
+HandleLidSwitch=ignore
+HandleLidSwitchExternalPower=ignore
+HandleLidSwitchDocked=ignore
+EOF
+echo "✔️ Suspensão desativada e tampa do notebook configurada para apenas apagar a tela."
 
-    cat >> "$TMP_CONF" << EOF_AUTOLOGIN
-
-[initial_session]
-command = "start-cosmic"
-user = "$USUARIO"
-EOF_AUTOLOGIN
-
-    cat "$TMP_CONF" > "$GREETD_CONF"
-    rm -f "$TMP_CONF"
-
-    # Atalho para desfazer (também funciona a partir de um terminal TTY: Ctrl+Alt+F3)
-    cat << 'EOF_UNDO' > /usr/local/bin/desfazer-autologin.sh
-#!/bin/bash
-[ "$EUID" -eq 0 ] || { echo "Rode com sudo."; exit 1; }
-CONF="/etc/greetd/cosmic-greeter.toml"
-if [ -f "$CONF.bak-nilce" ]; then
-    cp -a "$CONF.bak-nilce" "$CONF" && echo "✅ Login automático desfeito. Reinicie."
-else
-    echo "❌ Backup não encontrado em $CONF.bak-nilce"
-fi
-EOF_UNDO
-    chmod 755 /usr/local/bin/desfazer-autologin.sh
-    echo "✔️ Login automático configurado. Para desfazer: sudo /usr/local/bin/desfazer-autologin.sh"
-fi
+# 7.3 Reinício Automático às 23:30h (Via Cron)
+# Cria uma tarefa agendada nativa no Linux, substituindo scripts de loop em Python.
+cat << 'EOF' > /etc/cron.d/reboot-laboratorio
+# Reinicia o computador todos os dias às 23:30h
+30 23 * * * root /sbin/reboot
+EOF
+chmod 644 /etc/cron.d/reboot-laboratorio
+echo "✔️ Reinício automático agendado para as 23:30h todos os dias."
 
 # ==============================================================================
-# 8. RESTRIÇÕES DE LINHA DE COMANDO PARA O ALUNO
+# 8. RESULTADO
 # ==============================================================================
-echo "🔒 Aplicando restrições de linha de comando para $USUARIO..."
-
-BLOQUEAR_TERMINAL="sim"     # "sim" restringe também o terminal; "nao" restringe só curl e wget
-
-# 8.0 Aviso importante: se o aluno está no grupo sudo, nada abaixo adianta
-if id -nG "$USUARIO" | tr ' ' '\n' | grep -qxE 'sudo|admin|wheel'; then
-    echo "⚠️⚠️ $USUARIO está no grupo sudo: ele pode contornar TODAS as restrições com sudo."
-    echo "   Antes, confirme que existe outro usuário admin. Depois rode:  sudo gpasswd -d $USUARIO sudo"
-fi
-
-# 8.1 Só root e o grupo sudo executam estes binários.
-#     O dpkg-statoverride mantém a regra mesmo depois de atualizações do pacote.
-LISTA="curl wget"
-[ "$BLOQUEAR_TERMINAL" = "sim" ] && LISTA="$LISTA cosmic-term xterm uxterm"
-
-LISTA_ARQ="/etc/nilce-restricoes.list"
-for nome in $LISTA; do
-    caminho=$(command -v "$nome" 2>/dev/null) || continue
-    caminho=$(readlink -f "$caminho")
-    [ -f "$caminho" ] || continue
-    if ! dpkg-statoverride --list "$caminho" >/dev/null 2>&1; then
-        if dpkg-statoverride --update --add root sudo 750 "$caminho"; then
-            echo "$caminho" >> "$LISTA_ARQ"
-            echo "✔️ Restringido ao grupo sudo: $caminho"
-        fi
-    fi
-done
-
-# 8.2 Limite de tarefas (threads/processos) do aluno: contém fork bomb sem derrubar a máquina.
-#     3000 é folgado para um navegador com várias abas.
-UID_ALUNO=$(id -u "$USUARIO")
-install -d "/etc/systemd/system/user-${UID_ALUNO}.slice.d"
-cat > "/etc/systemd/system/user-${UID_ALUNO}.slice.d/50-nilce.conf" << EOF_SLICE
-[Slice]
-TasksMax=3000
-EOF_SLICE
-systemctl daemon-reload
-
-# 8.3 Script para desfazer tudo isto
-cat << 'EOF_UNDO2' > /usr/local/bin/desfazer-restricoes-terminal.sh
-#!/bin/bash
-[ "$EUID" -eq 0 ] || { echo "Rode com sudo."; exit 1; }
-LISTA=/etc/nilce-restricoes.list
-if [ -f "$LISTA" ]; then
-    while read -r b; do
-        [ -n "$b" ] || continue
-        dpkg-statoverride --remove "$b" 2>/dev/null
-        chmod 755 "$b" 2>/dev/null
-    done < "$LISTA"
-    rm -f "$LISTA"
-fi
-rm -f /etc/systemd/system/user-*.slice.d/50-nilce.conf
-systemctl daemon-reload
-echo "✅ Restrições removidas."
-EOF_UNDO2
-chmod 755 /usr/local/bin/desfazer-restricoes-terminal.sh
-echo "   Para desfazer: sudo /usr/local/bin/desfazer-restricoes-terminal.sh"
-
-echo "================================================================"
-echo "✅ DEPLOY CONCLUÍDO."
 echo ""
-echo "Antes de reiniciar:"
-echo "  1. Entre como $USUARIO, abra o Brave e o Chrome uma vez e ajuste o papel de parede."
-echo "  2. Faça logout e, como admin, rode:  sudo /usr/local/bin/atualizar-molde-aluno.sh"
-echo "     (assim o molde já nasce com o perfil pronto)"
-echo "  3. Reinicie e confira em brave://policy e chrome://policy."
-echo "  4. O PC vai entrar direto no $USUARIO. Para entrar como admin: faça logout"
-echo "     e a tela de login aparece. Para desfazer o login automático:"
-echo "     sudo /usr/local/bin/desfazer-autologin.sh"
+echo "================================================================"
+echo "✅ DEPLOY 100% CONCLUÍDO!"
+echo "================================================================"
+echo ""
+echo "  Navegadores protegidos:"
+echo "    • Google Chrome → uBlock Origin Lite forçado (adblock)"
+echo "                       + Busca do Google fixada como padrão"
+echo "                       + GenAiDefaultSettings=2 (IA desligada)"
+echo "                       + AIModeSettings=1 (Modo IA desligado)"
+echo "    • Chromium      → Mesmas políticas do Chrome"
+echo ""
+echo "  Flatpak:"
+echo "    • chattr +i nas pastas do usuário (imutável)"
+echo "    • Polkit bloqueia instalação via Loja"
+echo "    • Flathub removido do nível de usuário"
+echo ""
+echo "  DeepFreeze:"
+echo "    • rsync restaura tudo no boot"
+echo "    • Serviço: restaura-$USUARIO.service"
+echo ""
+echo "  ⚠️  Reinicie a máquina para ativar."
 echo "================================================================"

@@ -1,0 +1,9 @@
+# Pacotes de instalação pesados (GitHub limita arquivos a 100MB)
+*.deb
+
+# Logs de execução
+*.log
+
+# Pastas de perfil local e dados de sessão/chaves
+.config/
+.local/
