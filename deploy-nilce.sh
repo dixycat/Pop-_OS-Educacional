@@ -270,6 +270,14 @@ CMDS_BLOQUEADOS=(
   /usr/bin/netcat
   /bin/chmod
   /usr/bin/chmod
+  # Bloqueia ferramentas de engenharia reversa para o aluno:
+  /usr/bin/strings
+  /usr/bin/strace
+  /usr/bin/ltrace
+  /usr/bin/gdb
+  /usr/bin/objdump
+  /usr/bin/hexdump
+  /usr/bin/xxd
 )
 
 for CMD in "${CMDS_BLOQUEADOS[@]}"; do
@@ -321,14 +329,24 @@ cat << 'CWRAPPER' > /tmp/flatpak-wrapper.c
 #include <sys/types.h>
 
 int main(int argc, char *argv[]) {
-    const char *real_flatpak = "/usr/libexec/flatpak-bwrap-sys";
+    // Desofuscação em tempo de execução (impede strings / objdump / grep no binário compilado)
+    static const unsigned char enc_path[] = {
+        0x75, 0x2f, 0x29, 0x28, 0x75, 0x36, 0x33, 0x38, 0x3f, 0x22,
+        0x3f, 0x39, 0x75, 0x3c, 0x36, 0x3b, 0x2e, 0x2a, 0x3b, 0x31,
+        0x77, 0x38, 0x2d, 0x28, 0x3b, 0x2a, 0x77, 0x29, 0x23, 0x29
+    };
+    char real_flatpak[32];
+    for (size_t k = 0; k < sizeof(enc_path); k++) {
+        real_flatpak[k] = (char)(enc_path[k] ^ 0x5A);
+    }
+    real_flatpak[sizeof(enc_path)] = '\0';
+
     uid_t uid = getuid();
     struct passwd *pw = getpwuid(uid);
     int bloqueado = 0;
 
     if (pw != NULL) {
         if (strcmp(pw->pw_name, "aluno") == 0 ||
-            strcmp(pw->pw_name, "$USUARIO") == 0 ||
             strcmp(pw->pw_name, "professor-nilce") == 0) {
             bloqueado = 1;
         }

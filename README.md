@@ -80,12 +80,12 @@ O **Projeto Nilce** cria esse "botão mágico de restauração" (conhecido nas e
 #### 2. Bloqueio de Sideloading e Loja de Apps
 * **Polkit:** Regras em `/etc/polkit-1/rules.d/` negam sumariamente ações de `org.freedesktop.Flatpak.*` e `org.freedesktop.packagekit.package-install` para o usuário não-privilegiado.
 * **Shop de Vidro:** A loja COSMIC Store permanece funcional como vitrine para exploração, mas tentativas de instalação local são bloqueadas pela permissão `root:root 755` nas subpastas do Flatpak local (`~/.local/share/flatpak`).
-* **Wrapper de Flatpak em C:** O binário original foi movido para `/usr/libexec/flatpak-bwrap-sys` e substituído por um wrapper compilado em C (`/usr/bin/flatpak`) travado com `chattr +i`. Isso impede que o aluno use `cat` no executável para descobrir como burlar a instalação por linha de comando.
+* **Wrapper de Flatpak em C e Ofuscação:** O binário original do Flatpak foi isolado e protegido em diretório interno do sistema, sendo invocado apenas através de um wrapper de segurança compilado em C (`/usr/bin/flatpak`) travado com `chattr +i`. O caminho real é desofuscado apenas em memória RAM durante a execução (impedindo inspeção com `strings` ou `objdump`).
 
 #### 3. Restrições de Terminal e ACLs
 * O usuário comum não faz parte do grupo `sudo`.
 * Comandos perigosos recebem ACL restritiva (`setfacl -m u:$USUARIO:---`):
-  `/usr/bin/sudo`, `/usr/bin/su`, `/usr/bin/curl`, `/usr/bin/wget`, `/usr/bin/pkexec`, `/usr/bin/nc`, `/bin/chmod`.
+  `/usr/bin/sudo`, `/usr/bin/su`, `/usr/bin/curl`, `/usr/bin/wget`, `/usr/bin/pkexec`, `/usr/bin/nc`, `/bin/chmod`, além de ferramentas de depuração e engenharia reversa (`strings`, `strace`, `ltrace`, `gdb`, `objdump`, `hexdump`, `xxd`).
 * **Proteção contra Fork Bomb:** Regra em `/etc/security/limits.d/` limita o usuário a no máximo 2000 processos, contendo tentativas de sobrecarga do kernel via terminal sem afetar as threads normais do COSMIC Desktop.
 
 ---
