@@ -300,27 +300,47 @@ echo "✔️ Limite de processos configurado (max 2000)."
 # --- Wrapper de Segurança do Flatpak ---
 echo "🔒 Instalando wrapper de segurança para o comando flatpak..."
 
-# 1. Escolhemos um nome que pareça um componente interno do sistema
-REAL_FLATPAK="/usr/libexec/flatpak-bwrap-sys"
+# 1. Gera um nome ÚNICO por máquina baseado no hardware (machine-id)
+#    Cada PC da escola terá um nome diferente para o binário real.
+#    Quem ler o script no GitHub não saberá o nome do arquivo naquela máquina.
+HASH=$(sha256sum /etc/machine-id | head -c 8)
+REAL_FLATPAK="/usr/libexec/.sys-core-${HASH}"
 
 # 1.5. Remove a trava de imutabilidade caso o script já tenha sido rodado antes
 chattr -i /usr/bin/flatpak 2>/dev/null || true
 
-# 2. Renomeia o binário real (migrando do flatpak.real se existir)
+# 2. Renomeia o binário real (migrando de nomes antigos se existirem)
 if [ -f /usr/bin/flatpak.real ]; then
   mv /usr/bin/flatpak.real "$REAL_FLATPAK"
+elif [ -f /usr/libexec/flatpak-bwrap-sys ]; then
+  mv /usr/libexec/flatpak-bwrap-sys "$REAL_FLATPAK"
 elif [ -f /usr/bin/flatpak ] && [ ! -f "$REAL_FLATPAK" ]; then
   mv /usr/bin/flatpak "$REAL_FLATPAK"
 fi
 
-# 3. Cria o wrapper que bloqueia instalação por flag (EM C)
-# -----------------------------------------------------------------------
-# ESTRATÉGIA: Substituir o script bash por um executável compilado em C.
-# Isso impede que o aluno use 'cat /usr/bin/flatpak' para descobrir o
-# caminho do binário real e burlar o wrapper.
-# -----------------------------------------------------------------------
-echo "🔒 Compilando novo wrapper de segurança em C..."
-cat << 'CWRAPPER' > /tmp/flatpak-wrapper.c
+# 3. Tranca o binário real: SOMENTE root pode executar (chmod 700)
+#    Mesmo que o aluno descubra o caminho, recebe "Permissão negada".
+chmod 700 "$REAL_FLATPAK"
+chown root:root "$REAL_FLATPAK"
+
+# 4. Gera os bytes XOR do caminho DINÂMICO (ofuscação em tempo de compilação)
+#    O caminho nunca aparece como texto legível no binário compilado.
+echo "🔒 Compilando wrapper de segurança em C (caminho ofuscado por máquina)..."
+XOR_KEY=0x5A
+ENC_BYTES=$(python3 -c "
+path = '$REAL_FLATPAK'
+key = $XOR_KEY
+enc = [b ^ key for b in path.encode()]
+# Formata como inicializador de array C
+lines = []
+for i in range(0, len(enc), 10):
+    chunk = ', '.join(f'0x{b:02x}' for b in enc[i:i+10])
+    lines.append(f'        {chunk}')
+print(',\n'.join(lines))
+")
+PATH_LEN=${#REAL_FLATPAK}
+
+cat > /tmp/flatpak-wrapper.c << CWRAPPER
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -329,15 +349,13 @@ cat << 'CWRAPPER' > /tmp/flatpak-wrapper.c
 #include <sys/types.h>
 
 int main(int argc, char *argv[]) {
-    // Desofuscação em tempo de execução (impede strings / objdump / grep no binário compilado)
+    // Desofuscação em tempo de execução — caminho único por máquina
     static const unsigned char enc_path[] = {
-        0x75, 0x2f, 0x29, 0x28, 0x75, 0x36, 0x33, 0x38, 0x3f, 0x22,
-        0x3f, 0x39, 0x75, 0x3c, 0x36, 0x3b, 0x2e, 0x2a, 0x3b, 0x31,
-        0x77, 0x38, 0x2d, 0x28, 0x3b, 0x2a, 0x77, 0x29, 0x23, 0x29
+${ENC_BYTES}
     };
-    char real_flatpak[32];
+    char real_flatpak[${PATH_LEN} + 1];
     for (size_t k = 0; k < sizeof(enc_path); k++) {
-        real_flatpak[k] = (char)(enc_path[k] ^ 0x5A);
+        real_flatpak[k] = (char)(enc_path[k] ^ ${XOR_KEY});
     }
     real_flatpak[sizeof(enc_path)] = '\0';
 
@@ -377,22 +395,22 @@ int main(int argc, char *argv[]) {
 }
 CWRAPPER
 
-gcc -O2 /tmp/flatpak-wrapper.c -o /usr/bin/flatpak
+gcc -O2 -s /tmp/flatpak-wrapper.c -o /usr/bin/flatpak
 rm -f /tmp/flatpak-wrapper.c
 
-# 4. Permissões corretas
+# 5. Permissões corretas no wrapper
 chmod 755 /usr/bin/flatpak
 chown root:root /usr/bin/flatpak
 
-# 5. Remove ACLs antigas no binário real (se existirem)
+# 6. Remove ACLs antigas no binário real (se existirem)
 if [ -f "$REAL_FLATPAK" ]; then
   setfacl -b "$REAL_FLATPAK" 2>/dev/null || true
 fi
 
-# 6. Trava o wrapper contra modificação
+# 7. Trava o wrapper contra modificação
 chattr -i /usr/bin/flatpak 2>/dev/null || true
 chattr +i /usr/bin/flatpak
-echo "✔️ Wrapper C do flatpak instalado e protegido. Bypass bloqueado."
+echo "✔️ Wrapper C do flatpak instalado e protegido (nome único: .sys-core-${HASH})."
 
 
 # ==============================================================================
