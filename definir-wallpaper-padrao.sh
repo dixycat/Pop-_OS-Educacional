@@ -21,10 +21,14 @@
 ARQ="$1"
 RAIZ="${2:-}"
 RAIZ="${RAIZ%/}"            # vazio = sistema atual
-USUARIO="professor-nilce"
+USUARIOS=("aluno" "professor-nilce")
 
 PASTA="$RAIZ/usr/share/backgrounds/cosmic"
-CONF="$RAIZ/usr/share/cosmic/com.system76.CosmicBackground/v1/all"
+COSMIC_APPS=(
+    "com.system76.CosmicBackground"
+    "com.system76.CosmicBackground.Dark"
+    "com.system76.CosmicBackground.Light"
+)
 
 if [ "$EUID" -ne 0 ]; then
     echo "❌ Rode com sudo."
@@ -74,60 +78,90 @@ trocar_source() {
     sed -i -E "s|source: *Path\(\"[^\"]*\"\)|source: Path(\"$CAMINHO\")|" "$f"
 }
 
-# --- Padrão do sistema (vale para usuários novos e para a tela de bloqueio) ---
-mkdir -p "$(dirname "$CONF")"
-if [ -f "$CONF" ] && trocar_source "$CONF"; then
-    echo "✔️ Padrão do sistema atualizado: $CONF"
-else
-    [ -f "$CONF" ] && cp -a "$CONF" "$CONF.bak-nilce"
-    cat > "$CONF" << EOF_CONF
+escrever_all() {
+    local f="$1"
+    cat > "$f" << EOF_CONF
 (
     output: "all",
     source: Path("$CAMINHO"),
     filter_by_theme: false,
-    rotation_frequency: 300,
+    rotation_frequency: 3600,
+    transition_duration: 500,
     filter_method: Lanczos,
     scaling_mode: Zoom,
     sampling_method: Alphanumeric,
 )
 EOF_CONF
-    chmod 644 "$CONF"
-    echo "⚠️ Arquivo de padrão ausente ou em outro formato: criei um novo em $CONF"
-    echo "   Confira depois de instalar se o wallpaper aparece (o formato pode variar entre versões)."
-fi
+}
+
+# --- Padrão do sistema (vale para usuários novos e para a tela de login) ---
+for app in "${COSMIC_APPS[@]}"; do
+    CONF="$RAIZ/usr/share/cosmic/$app/v1/all"
+    mkdir -p "$(dirname "$CONF")"
+    if [ -f "$CONF" ] && trocar_source "$CONF"; then
+        echo "✔️ Padrão do sistema atualizado: $CONF"
+    else
+        [ -f "$CONF" ] && cp -a "$CONF" "$CONF.bak-nilce"
+        escrever_all "$CONF"
+        chmod 644 "$CONF"
+        echo "✔️ Padrão do sistema criado em: $CONF"
+    fi
+done
 
 # --- Configuração por usuário -------------------------------------------------
 # A configuração do usuário tem prioridade sobre o padrão do sistema, então
-# gravamos também nela (é o mesmo arquivo que o COSMIC Settings escreve).
+# gravamos também nela (é o mesmo arquivo que o COSMIC Settings escreve),
+# atualizando CosmicBackground, .Dark e .Light.
 aplicar_em() {
     # $1 = pasta .config, $2 = usuário dono (vazio = root)
     local base="$1" dono="$2"
-    local uc="$base/cosmic/com.system76.CosmicBackground/v1/all"
+    local app ucdir uc same
 
-    if [ -n "$dono" ]; then
-        runuser -u "$dono" -- mkdir -p "$(dirname "$uc")" || return 1
-    else
-        mkdir -p "$(dirname "$uc")"
-    fi
+    for app in "${COSMIC_APPS[@]}"; do
+        ucdir="$base/cosmic/$app/v1"
+        uc="$ucdir/all"
+        same="$ucdir/same-on-all"
 
-    if [ -f "$uc" ] && trocar_source "$uc"; then
-        :
-    else
-        [ -f "$uc" ] && cp -a "$uc" "$uc.bak-nilce"
-        cp "$CONF" "$uc"
-    fi
-    [ -n "$dono" ] && chown "$dono:$dono" "$uc"
-    chmod 644 "$uc"
+        if [ -n "$dono" ]; then
+            runuser -u "$dono" -- mkdir -p "$ucdir" || return 1
+        else
+            mkdir -p "$ucdir"
+        fi
+
+        if [ -f "$uc" ] && trocar_source "$uc"; then
+            :
+        else
+            [ -f "$uc" ] && cp -a "$uc" "$uc.bak-nilce"
+            escrever_all "$uc"
+        fi
+        printf 'true\n' > "$same"
+
+        if [ -n "$dono" ]; then
+            chown "$dono:$dono" "$uc" "$same"
+        fi
+        chmod 644 "$uc" "$same"
+    done
 }
 
-# Usuários criados depois (inclusive os do instalador) recebem a configuração pelo /etc/skel
+# Usuários criados depois (inclusive os do instalador e Live ISO) recebem via /etc/skel
 aplicar_em "$RAIZ/etc/skel/.config" ""
 echo "✔️ Configuração incluída no /etc/skel (vale para usuários novos)."
 
-# No sistema instalado: atualiza o aluno e quem chamou o script com sudo
+# No sistema instalado: atualiza o usuário padrão da escola e quem chamou com sudo
 if [ -z "$RAIZ" ]; then
-    for u in "$USUARIO" "${SUDO_USER:-}"; do
-        [ -n "$u" ] && [ "$u" != "root" ] && id "$u" >/dev/null 2>&1 || continue
+    LISTA_USUARIOS=("${USUARIOS[@]}")
+    if [ -n "${SUDO_USER:-}" ]; then
+        LISTA_USUARIOS+=("$SUDO_USER")
+    fi
+
+    PROCESSADOS=" "
+    for u in "${LISTA_USUARIOS[@]}"; do
+        [ -n "$u" ] && [ "$u" != "root" ] || continue
+        case "$PROCESSADOS" in
+            *" $u "*) continue ;;
+        esac
+        PROCESSADOS+="$u "
+        id "$u" >/dev/null 2>&1 || continue
         home=$(getent passwd "$u" | cut -d: -f6)
         [ -d "$home" ] || continue
         if aplicar_em "$home/.config" "$u"; then
